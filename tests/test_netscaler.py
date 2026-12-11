@@ -327,6 +327,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("disable ns feature AAA", fake.log)
 
+    def test_untested_warning_is_shown(self):
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            self._run(["n"], '{"fix_type":"none"}')
+        self.assertIn("NOT been tested against a real appliance", buf.getvalue())
+
     def test_firmware_upgrade_only_never_applies(self):
         rc, fake, _ = self._run(["y"], '{"fix_type":"firmware_upgrade"}')
         self.assertEqual(rc, 0)

@@ -10,7 +10,7 @@
 
 Name:           vulnscan-ai
 Epoch:          1
-Version:        0.5.0
+Version:        0.5.1
 Release:        1%{?dist}
 Summary:        RHEL vulnerability scanner with AI-assisted, approval-gated remediation
 
@@ -120,6 +120,10 @@ install -d -m0750 %{buildroot}%{_sharedstatedir}/%{name}/reports
 %systemd_postun_with_restart %{name}-dashboard.service
 
 %changelog
+* Fri Dec 11 2026 vulnscan-ai <noreply@example.invalid> - 1:0.5.1-1
+- `netscaler` now prints a warning on every use of the appliance-facing
+  options (--check, planning, --rollback): its CLI/output formats have not
+  been tested against a real NetScaler. Use --check and --dry-run first.
 * Fri Dec 11 2026 vulnscan-ai <noreply@example.invalid> - 1:0.5.0-1
 - New: `netscaler` command, a mitigation planner for NetScaler (Citrix
   ADC / Gateway) CVEs that have no patch yet. Over SSH (key/agent only,

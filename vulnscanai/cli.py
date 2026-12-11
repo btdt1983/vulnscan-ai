@@ -1176,6 +1176,9 @@ def cmd_netscaler(cfg: Config, args) -> int:
             print(f"  {p.run_id}  [{p.state}]  {p.cve}  {p.host}  {p.summary[:60]}")
         return 0
 
+    _eprint("  ! netscaler: the NetScaler CLI/output formats this command relies on have\n"
+            "    NOT been tested against a real appliance. Start with --check and --dry-run,\n"
+            "    and review every command before it runs.")
     run = ns.make_runner(cfg)
     if args.rollback:
         plan, ok = ns.rollback_run(cfg, args.rollback, run,
