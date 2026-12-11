@@ -39,6 +39,7 @@ from urllib.parse import parse_qs
 from . import __version__, feeds
 from .feeds import NewsItem
 from .models import (
+    no_patch_hint,
     ComplianceReport, Finding, compliance_from_json, findings_from_json,
     severity_rank,
 )
@@ -342,6 +343,10 @@ def _finding_html(f: Finding, allow_fix: bool = False) -> str:
         flags.append(f"vendor: {html.escape(f.vendor_fix_state)}")
     if f.runtime_state and f.runtime_state != "active":
         flags.append(f"runtime: {html.escape(f.runtime_state)}")
+    hint = no_patch_hint(f)
+    if hint:
+        flags.append("no vendor patch &mdash; interim fix (run on the host): "
+                     f"<code>{html.escape(hint)}</code>")
     if flags:
         parts.append('<div class="meta">' + " &middot; ".join(flags) + "</div>")
     if f.description:
@@ -931,7 +936,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                               render_fix_result("Finding not found", "", None,
                                                 allow_fix, error="No such finding."))
 
-        from .ai import ProviderError, get_provider
+        from .ai import ProviderError, ai_timeout, get_provider
         from . import remediation, catalog
         # Catalog-first, mirroring the CLI: a package/advisory finding gets a
         # deterministic dnf plan with no AI call (works even with no provider);
@@ -939,7 +944,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         rem = catalog.build(target) if getattr(cfg, "offline_catalog", True) else None
         if rem is None:
             try:
-                provider = get_provider(cfg.provider, cfg.model, timeout=cfg.timeout,
+                provider = get_provider(cfg.provider, cfg.model, timeout=ai_timeout(cfg.timeout),
                                         effort=getattr(cfg, "claude_effort", None))
             except ProviderError as exc:
                 return self._html(200, render_fix_result(

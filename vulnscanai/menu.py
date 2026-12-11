@@ -602,6 +602,75 @@ def _b_network(cfg) -> Optional[List[str]]:
     return argv
 
 
+def _b_srcpatch(cfg) -> Optional[List[str]]:
+    action = _choose("Interim fix for an open-source CVE with no vendor patch", [
+        ("Plan a fix for a package + CVE", "plan"),
+        ("List previous runs", "runs"),
+        ("Roll back an installed local patch", "rollback"),
+    ])
+    if action is _CANCEL:
+        return None
+    if action == "runs":
+        return ["srcpatch", "--runs"]
+    if action == "rollback":
+        rid = _ask("Run id to roll back (see 'List previous runs')", "")
+        return ["srcpatch", "--rollback", rid] if rid else None
+    pkg = _ask("Installed package name (e.g. openssl)", "")
+    if not pkg:
+        return None
+    cve = _ask("CVE id (e.g. CVE-2026-1234)", "")
+    if not cve:
+        return None
+    argv = ["srcpatch", "--package", pkg, "--cve", cve]
+    url = _ask("Upstream fix URL (blank = look it up in the CVE's NVD references)", "")
+    if url:
+        argv += ["--patch-url", url]
+    return argv
+
+
+def _b_netscaler(cfg) -> Optional[List[str]]:
+    targets = list(getattr(cfg, "netscaler_targets", None) or [])
+    action = _choose("NetScaler mitigation (CVE without a patch)", [
+        ("Plan a mitigation for a CVE", "plan"),
+        ("Check connectivity (read-only probe)", "check"),
+        ("Authorize an appliance", "add"),
+        ("Remove an appliance", "remove"),
+        ("List previous runs", "runs"),
+        ("Roll back an applied mitigation", "rollback"),
+        ("Show configured appliances", "list"),
+    ], subtitle="Untested against a real appliance: use the probe and --dry-run first.")
+    if action is _CANCEL:
+        return None
+    if action == "list":
+        return ["netscaler"]
+    if action == "runs":
+        return ["netscaler", "--runs"]
+    if action == "add":
+        h = _ask("Appliance hostname/IP to authorize", "")
+        return ["netscaler", "--add", h] if h else None
+    if action == "remove":
+        h = _ask("Appliance hostname/IP to remove", "")
+        return ["netscaler", "--remove", h] if h else None
+    if action == "rollback":
+        rid = _ask("Run id to roll back", "")
+        return ["netscaler", "--rollback", rid] if rid else None
+    host = _ask("Appliance" + (f" ({', '.join(targets[:3])})" if targets else ""), "")
+    if not host:
+        return None
+    if action == "check":
+        return ["netscaler", "--host", host, "--check"]
+    cve = _ask("CVE id", "")
+    if not cve:
+        return None
+    argv = ["netscaler", "--host", host, "--cve", cve]
+    f = _ask("Vendor advisory text file (blank = skip)", "")
+    if f:
+        argv += ["--advisory-file", f]
+    if _ask_yesno("Dry run (read-only, change nothing)?", True):
+        argv.append("--dry-run")
+    return argv
+
+
 # Top-level menu entries: (label, key). ``info``/``providers``/``setup`` take no
 # options, so they build a trivial argv inline.
 _TOP: List[Tuple[str, str]] = [
@@ -609,6 +678,8 @@ _TOP: List[Tuple[str, str]] = [
     ("Compliance benchmark (CIS / STIG / PCI-DSS)", "compliance"),
     ("Network scan (remote nmap exposure check)", "network"),
     ("Fix findings (AI-assisted, approval-gated)", "fix"),
+    ("Interim fix: open-source CVE with no vendor patch", "srcpatch"),
+    ("NetScaler mitigation: CVE with no patch (SSH)", "netscaler"),
     ("Roll back an applied fix", "rollback"),
     ("Audit log (applied fixes & rollbacks)", "audit"),
     ("Report from the last scan", "report"),
@@ -627,6 +698,8 @@ _BUILDERS = {
     "compliance": _b_compliance,
     "network": _b_network,
     "fix": _b_fix,
+    "srcpatch": _b_srcpatch,
+    "netscaler": _b_netscaler,
     "rollback": _b_rollback,
     "audit": _b_audit,
     "report": _b_report,

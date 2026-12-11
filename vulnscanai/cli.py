@@ -15,7 +15,8 @@ import sys
 from typing import Dict, List, Optional
 
 from . import __version__, export_fix, remediation
-from .ai import PROVIDERS, ProviderError, get_provider
+from .ai import (AI_BACKPORT_TIMEOUT, PROVIDERS, ProviderError, ai_timeout,
+                 get_provider)
 from .config import Config
 from .fips import status_line
 from .branding import print_banner
@@ -153,7 +154,7 @@ def _maybe_refresh_oval(cfg: Config) -> None:
     why = "not staged yet" if age is None else f"{age:.0f} days old (> {max_age})"
     _eprint(f"  > OVAL feed {why}; auto-refreshing (this can be tens of MB)...")
     try:
-        download_oval(cfg, timeout=max(cfg.timeout, 180))
+        download_oval(cfg, timeout=ai_timeout(cfg.timeout, AI_BACKPORT_TIMEOUT))
     except Exception as exc:  # noqa: BLE001
         _eprint(f"  - OVAL auto-update failed ({exc}); using the existing feed "
                 f"if present (run 'vulnscan-ai update-oval' to stage one)")
@@ -617,6 +618,20 @@ def _print_step(r: dict) -> None:
             print(f"        {line}", flush=True)
 
 
+def _print_no_patch_hints(findings) -> None:
+    """Point at `srcpatch` for package CVEs the vendor has no update for."""
+    from .models import no_patch_hint
+    hints = [(f, h) for f in findings for h in [no_patch_hint(f)] if h]
+    if not hints:
+        return
+    print(f"\n{len(hints)} finding(s) have NO vendor patch (dnf cannot fix them). "
+          f"Interim option for open-source packages:")
+    for f, h in hints[:10]:
+        print(f"  {f.package}  {f.cve_ids[0]}\n      {h}")
+    if len(hints) > 10:
+        print(f"  ... and {len(hints) - 10} more")
+
+
 def cmd_fix(cfg: Config, args) -> int:
     if args.scan:
         print(f"Scanning {_hostname()} ...")
@@ -645,7 +660,8 @@ def cmd_fix(cfg: Config, args) -> int:
     findings = _filter_severity(findings, args.min_severity or cfg.min_severity)
 
     provider = get_provider(args.provider or cfg.provider, args.model or cfg.model,
-                            timeout=cfg.timeout, effort=cfg.claude_effort)
+                            timeout=ai_timeout(cfg.timeout),
+                            effort=cfg.claude_effort)
     # The offline catalog builds a deterministic dnf plan for package/advisory
     # findings with no AI call, so a missing provider is no longer a dead end:
     # fall back to the catalog. --offline forces catalog-only (never call the
@@ -692,6 +708,7 @@ def cmd_fix(cfg: Config, args) -> int:
                             offline=offline, use_catalog=use_catalog,
                             ground=ground,
                             datastream=getattr(cfg, "compliance_datastream", None))
+    _print_no_patch_hints(findings)
 
     # Surface AI failures up front. A failed proposal used to show only an opaque
     # "(AI proposal failed)" per finding, hiding the real reason (e.g. "credit
@@ -922,7 +939,8 @@ def cmd_scheduled(cfg: Config, args) -> int:
 
     if args.plan and findings:
         provider = get_provider(args.provider or cfg.provider,
-                                args.model or cfg.model, timeout=cfg.timeout,
+                                args.model or cfg.model,
+                                timeout=ai_timeout(cfg.timeout),
                                 effort=cfg.claude_effort)
         use_catalog = getattr(cfg, "offline_catalog", True)
         ground = getattr(cfg, "scap_grounding", True)
@@ -978,7 +996,7 @@ def cmd_update_oval(cfg: Config, args) -> int:
     print(f"Detected distribution: {distro_id} {major}")
     print("Downloading OVAL security feed (this can be tens of MB)...")
     try:
-        path = download_oval(cfg, timeout=max(cfg.timeout, 180))
+        path = download_oval(cfg, timeout=ai_timeout(cfg.timeout, AI_BACKPORT_TIMEOUT))
     except RuntimeError as exc:
         _eprint(str(exc))
         return 1
@@ -1189,8 +1207,14 @@ def cmd_netscaler(cfg: Config, args) -> int:
                                       applied=False, rolled_back=ok,
                                       apply_results=list(plan.steps))),
                      event="rollback", source="cli")
-        print("Rollback complete and saved." if ok else
-              "Rollback FAILED -- restore manually from the run directory / appliance backup.")
+        if ok:
+            print("Rollback complete and saved.")
+        elif plan.state == "unsaved":
+            print("Undone in the running config, but `save ns config` failed. "
+                  f"Retry:  vulnscan-ai netscaler --rollback {plan.run_id}")
+        else:
+            print("Rollback FAILED -- check the appliance; the saved config is in the "
+                  "run directory (retry with --rollback).")
         return 0 if ok else 1
 
     if not args.host:
@@ -1221,7 +1245,7 @@ def cmd_netscaler(cfg: Config, args) -> int:
         _eprint("give the vulnerability with --cve CVE-YYYY-NNNN")
         return 2
     provider = get_provider(args.provider or cfg.provider, args.model or cfg.model,
-                            timeout=max(cfg.timeout, 120), effort=cfg.claude_effort)
+                            timeout=ai_timeout(cfg.timeout), effort=cfg.claude_effort)
     if not provider.available():
         _eprint(f"AI provider {provider.name!r} is not available (no API key?).")
         return 2
@@ -1266,6 +1290,11 @@ def cmd_netscaler(cfg: Config, args) -> int:
     if plan.fix_type == "none" or not plan.commands:
         print("\n  Nothing to change on this appliance.")
         return 0
+    if plan.blocked:
+        print("\n  The plan was blocked by screening, so nothing is exported or applied:")
+        for b in plan.blocked:
+            print(f"    - {b}")
+        return 1
     apply_f, rollback_f = ns.export_batch(plan, run_dir)
     if not sys.stdin.isatty():
         print(f"\n  Non-interactive: nothing applied. Exported:\n    {apply_f}\n    {rollback_f}")
@@ -1408,7 +1437,7 @@ def cmd_srcpatch(cfg: Config, args) -> int:
     else:
         print("  The upstream patch does not apply as-is; a backport is needed.")
         provider = get_provider(args.provider or cfg.provider, args.model or cfg.model,
-                                timeout=max(cfg.timeout, 180), effort=cfg.claude_effort)
+                                timeout=ai_timeout(cfg.timeout, AI_BACKPORT_TIMEOUT), effort=cfg.claude_effort)
         if not provider.available():
             _eprint(f"  AI provider {provider.name!r} is unavailable; exporting the upstream patch.")
             plan.patch_text = upstream

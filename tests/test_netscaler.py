@@ -30,13 +30,16 @@ CFG_TEXT = ('set ns config -IPAddress 10.0.0.2\n'
 
 class FakeNS:
     """Scriptable appliance: records commands, can fail specific ones."""
-    def __init__(self, ha=HA_PRIMARY, fail=(), break_health_after=None):
+    def __init__(self, ha=HA_PRIMARY, fail=(), break_health_after=None, raise_on=()):
         self.ha, self.fail, self.log = ha, set(fail), []
+        self.raise_on = set(raise_on)
         self.break_health_after = break_health_after
         self.applied = 0
 
     def __call__(self, host, cmd):
         self.log.append(cmd)
+        if cmd in self.raise_on:
+            raise ns.NetscalerError("ssh timed out")
         if cmd in self.fail:
             return 0, "ERROR: boom\n", ""
         if cmd == "show ns version":
@@ -72,9 +75,18 @@ def good_plan(host="ns1.example"):
     }, host, "CVE-2025-0001")
 
 
+class TimeoutFloorTests(unittest.TestCase):
+    def test_single_floor(self):
+        from vulnscanai.ai import AI_BACKPORT_TIMEOUT, AI_MIN_TIMEOUT, ai_timeout
+        self.assertEqual(ai_timeout(30), AI_MIN_TIMEOUT)
+        self.assertEqual(ai_timeout(600), 600)
+        self.assertEqual(ai_timeout(30, AI_BACKPORT_TIMEOUT), AI_BACKPORT_TIMEOUT)
+        self.assertEqual(ai_timeout(None), AI_MIN_TIMEOUT)
+
+
 class ScreenTests(unittest.TestCase):
     def test_allows_config_verbs(self):
-        for c in ('set ns param -x 1', 'disable ns feature AAA',
+        for c in ('set ns httpProfile p1 -dropInvalReqs ENABLED', 'disable ns feature AAA',
                   'add responder policy p1 "HTTP.REQ.URL.CONTAINS(\\"/x\\") || HTTP.REQ.URL.CONTAINS(\\"/y\\")" DROP'):
             self.assertIsNone(ns.screen_ns_command(c), c)
 
@@ -84,7 +96,7 @@ class ScreenTests(unittest.TestCase):
                   "set ns param $(id)", "set ns param x\nshell", "batch -f x",
                   "add system user evil pw", "set system user nsroot -password x",
                   "rm ns ip 10.0.0.1", "set ha node -hastatus STAYSECONDARY",
-                  "add ns acl a ALLOW", "install ns update", "set ns param \"unbalanced",
+                  "add ns acl a ALLOW", "install ns update", "set responder policy p \"unbalanced",
                   "", "show ns version"):
             self.assertIsNotNone(ns.screen_ns_command(c), c)
 
@@ -150,13 +162,94 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(p.verification)
 
 
+class ReviewFixTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = make_cfg(self.tmp)
+        _, self.rd = ns.new_run_dir(self.cfg, "ns1.example")
+
+    def three(self):
+        return ns.sanitize_plan({
+            "fix_type": "mitigation",
+            "commands": ["disable ns feature AAA", "disable ns feature LB", "disable ns feature CS"],
+            "rollback_commands": ["enable ns feature AAA", "enable ns feature LB", "enable ns feature CS"],
+        }, "ns1.example", "CVE-2025-1")
+
+    def test_transport_error_mid_apply_rolls_back(self):
+        fake = FakeNS(raise_on={"disable ns feature LB"})
+        plan = self.three()
+        self.assertFalse(ns.apply_plan(self.cfg, plan, self.rd, fake))   # no exception
+        self.assertEqual(plan.state, "rolled-back")
+        self.assertIn("enable ns feature AAA", fake.log)
+        self.assertNotIn("save ns config", fake.log)
+
+    def test_transport_error_during_save_is_failed_not_crash(self):
+        fake = FakeNS(raise_on={"save ns config"})
+        plan = good_plan()
+        self.assertFalse(ns.apply_plan(self.cfg, plan, self.rd, fake))
+        self.assertEqual(plan.state, "failed")
+
+    def test_failed_verification_rolls_back_and_never_saves(self):
+        fake = FakeNS(fail={"show ns feature"})
+        plan = good_plan()                       # verification = show ns feature
+        self.assertFalse(ns.apply_plan(self.cfg, plan, self.rd, fake))
+        self.assertEqual(plan.state, "rolled-back")
+        self.assertIn("enable ns feature AAA", fake.log)
+        self.assertNotIn("save ns config", fake.log)
+
+    def test_failed_state_can_be_rolled_back(self):
+        plan = good_plan(); plan.run_id = os.path.basename(self.rd)
+        self.assertFalse(ns.apply_plan(self.cfg, plan, self.rd, FakeNS(fail={"save ns config"})))
+        self.assertEqual(plan.state, "failed")   # live but unsaved
+        fake = FakeNS()
+        p2, ok = ns.rollback_run(self.cfg, plan.run_id, fake)
+        self.assertTrue(ok)
+        self.assertEqual(p2.state, "rolled-back")
+        self.assertEqual(fake.log[-1], "save ns config")
+
+    def test_rolled_back_only_after_save_succeeds(self):
+        plan = good_plan(); plan.run_id = os.path.basename(self.rd)
+        self.assertTrue(ns.apply_plan(self.cfg, plan, self.rd, FakeNS()))
+        p2, ok = ns.rollback_run(self.cfg, plan.run_id, FakeNS(fail={"save ns config"}))
+        self.assertFalse(ok)
+        self.assertEqual(p2.state, "unsaved")    # undone live, save pending
+        fake = FakeNS()
+        p3, ok = ns.rollback_run(self.cfg, plan.run_id, fake)    # retry = only the save
+        self.assertTrue(ok)
+        self.assertEqual(p3.state, "rolled-back")
+        self.assertEqual(fake.log, ["save ns config"])
+
+    def test_blocked_plan_is_not_exported(self):
+        p = ns.sanitize_plan({"fix_type": "mitigation", "commands": ["shell id"],
+                              "rollback_commands": ["set responder policy p x"]}, "h", "CVE-2025-1")
+        with self.assertRaises(ns.NetscalerError):
+            ns.export_batch(p, self.rd)
+        self.assertFalse(os.path.exists(os.path.join(self.rd, "apply.batch")))
+
+    def test_object_allow_list(self):
+        for c in ("add ns pbr p1 ALLOW", "set aaa user admin -password x",
+                  "add authentication ldapAction a", "add ns trafficDomain 5",
+                  "rm ssl certKey ck", "set ns param -x 1"):
+            self.assertIsNotNone(ns.screen_ns_command(c), c)
+        for c in ("add responder policy p \"HTTP.REQ.URL.CONTAINS(\\\"/x\\\")\" DROP",
+                  "bind lb vserver v1 -policyName p -priority 10", "disable ns feature AAA"):
+            self.assertIsNone(ns.screen_ns_command(c), c)
+
+    def test_escaped_quote_handling(self):
+        # an escaped quote must not end the string early and expose the ';'
+        self.assertIsNone(ns.screen_ns_command(
+            'add responder policy p "a\\"; b" DROP'))
+        self.assertIsNotNone(ns.screen_ns_command(
+            'add responder policy p "a" ; shell DROP'))
+
+
 class ConfigNotSharedTests(unittest.TestCase):
     class Stub:
         name, model = "stub", "m"
         def complete(self, system, user):
-            return ('{"fix_type":"mitigation","commands":["set ns param -x 1",'
+            return ('{"fix_type":"mitigation","commands":["set ns httpProfile p1 -x 1",'
                     '"disable ns feature AAA"],"rollback_commands":'
-                    '["unset ns param -x","enable ns feature AAA"]}')
+                    '["unset ns httpProfile p1 -x","enable ns feature AAA"]}')
 
     def test_set_blocked_without_config(self):
         p = ns.propose(self.Stub(), "h", "CVE-2025-1", {}, "primary", "adv", None)
@@ -326,6 +419,15 @@ class CliTests(unittest.TestCase):
         rc, fake, _ = self._run(["y", "1"], self.PLAN)
         self.assertEqual(rc, 0)
         self.assertNotIn("disable ns feature AAA", fake.log)
+
+    def test_blocked_plan_exports_and_applies_nothing(self):
+        bad = ('{"fix_type":"mitigation","commands":["shell id"],'
+               '"rollback_commands":["set responder policy p x"]}')
+        rc, fake, cfg = self._run(["y"], bad)
+        self.assertEqual(rc, 1)
+        self.assertFalse(any(c.startswith(("shell", "set", "save", "create")) for c in fake.log))
+        for d in os.listdir(os.path.join(cfg.state_dir, "netscaler")):
+            self.assertFalse(os.path.exists(os.path.join(cfg.state_dir, "netscaler", d, "apply.batch")))
 
     def test_untested_warning_is_shown(self):
         import io

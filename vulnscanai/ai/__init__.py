@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from typing import Dict, Optional, Type
 
-from .base import AIProvider, ProviderError, extract_json
+from .base import (AI_BACKPORT_TIMEOUT, AI_MIN_TIMEOUT, AIProvider, ProviderError,
+                   ai_timeout, extract_json)
 from .claude import ClaudeProvider
 from .deepseek import DeepSeekProvider
 from .gemini import GeminiProvider
@@ -38,6 +39,7 @@ def get_provider(name: str, model: Optional[str] = None,
 
 
 __all__ = [
-    "AIProvider", "ProviderError", "extract_json",
+    "AIProvider", "ProviderError", "extract_json", "ai_timeout",
+    "AI_MIN_TIMEOUT", "AI_BACKPORT_TIMEOUT",
     "PROVIDERS", "get_provider",
 ]

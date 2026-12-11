@@ -396,6 +396,35 @@ def apply_ignores(findings: List[Finding],
 # "not affected" verdict is safe to drop.
 VENDOR_NOT_AFFECTED = "not affected"
 VENDOR_NO_FIX_STATES = {"will not fix", "out of support scope", "fix deferred"}
+# Red Hat "Affected": a fix is planned but not shipped yet.
+VENDOR_PENDING_STATES = {"affected"}
+
+
+def no_patch_hint(f: "Finding") -> Optional[str]:
+    """The `srcpatch` command that offers an interim fix, when this package CVE
+    has NO vendor update: Red Hat will not fix / deferred it, or marks it
+    affected (fix pending) while no advisory or fixed version exists. None for
+    everything else (config findings, remote targets, anything already fixable
+    with `dnf update`)."""
+    import re
+    import shlex
+    if f.source not in ("dnf", "oscap") or f.target or not f.package or not f.cve_ids:
+        return None
+    state = (f.vendor_fix_state or "").strip().lower()
+    if state in VENDOR_NO_FIX_STATES:
+        pass
+    elif state in VENDOR_PENDING_STATES and not (f.advisory or f.fixed_version):
+        pass
+    else:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,100}", f.package) or \
+            not re.fullmatch(r"CVE-\d{4}-\d{4,}", f.cve_ids[0], re.I):
+        return None
+    from .srcpatch import package_policy      # lazy: avoids an import cycle
+    if package_policy(f.package, False)[0] == "blocked":
+        return None                           # kernel/glibc/systemd/...: never rebuilt
+    return (f"vulnscan-ai srcpatch --package {shlex.quote(f.package)} "
+            f"--cve {f.cve_ids[0].upper()}")
 
 
 def apply_vendor_states(findings: List[Finding]) -> Tuple[List[Finding], int]:

@@ -17,6 +17,16 @@ from typing import List, Optional
 from .. import http
 
 
+# Reasoning models routinely need longer than the 30s HTTP default for a plan.
+# Every AI call site uses ai_timeout() so the floor lives in exactly one place.
+AI_MIN_TIMEOUT = 120
+AI_BACKPORT_TIMEOUT = 180      # source backports send whole files
+
+
+def ai_timeout(cfg_timeout: int, floor: int = AI_MIN_TIMEOUT) -> int:
+    return max(int(cfg_timeout or 0), floor)
+
+
 class ProviderError(Exception):
     pass
 

@@ -10,7 +10,7 @@
 
 Name:           vulnscan-ai
 Epoch:          1
-Version:        0.5.1
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        RHEL vulnerability scanner with AI-assisted, approval-gated remediation
 
@@ -120,6 +120,25 @@ install -d -m0750 %{buildroot}%{_sharedstatedir}/%{name}/reports
 %systemd_postun_with_restart %{name}-dashboard.service
 
 %changelog
+* Fri Dec 11 2026 vulnscan-ai <noreply@example.invalid> - 1:0.6.0-1
+- New: `fix`, the report and the dashboard flag package CVEs that have no
+  vendor patch (Red Hat will-not-fix / fix-deferred / out-of-support, or
+  affected with no advisory or fixed version) and print the matching
+  `srcpatch` command. Never for kernel/glibc/systemd/rpm/dnf.
+- New: `srcpatch` and `netscaler` in the interactive menu.
+- Fix: AI calls wait at least 120 s (180 s for a srcpatch backport)
+  whatever `timeout` is; reasoning models need longer than 30 s.
+- Fix (netscaler): an ssh timeout mid-apply now rolls back instead of
+  leaving a half-applied change; a failed verification command rolls
+  back and never saves; `failed` and `unsaved` runs can be retried with
+  --rollback; a blocked plan is never exported; mitigations are limited
+  to an allow-list of object types; escaped quotes are parsed correctly.
+- Fix (srcpatch): a timeout during install now downgrades; `failed` and
+  `built` runs are retryable and only the packages that differ are
+  downgraded; the build proves %prep really applies the patch and `%autosetup
+  -N` / ranged `%autopatch` specs get an explicit %patch; the signature
+  check no longer misreads a path containing "bad"; patch paths are read
+  from diff headers only, so a removed `-- comment` line is not a file.
 * Fri Dec 11 2026 vulnscan-ai <noreply@example.invalid> - 1:0.5.1-1
 - `netscaler` now prints a warning on every use of the appliance-facing
   options (--check, planning, --rollback): its CLI/output formats have not

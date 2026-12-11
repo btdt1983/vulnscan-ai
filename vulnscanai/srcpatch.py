@@ -247,16 +247,48 @@ _SKIP_PATH = re.compile(r"(^|/)(tests?|testsuite|t|doc|docs|man|examples?)/|"
                         r"(^|/)(CHANGES|NEWS|ChangeLog|README)[^/]*$", re.I)
 
 
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
 def patch_paths(text: str) -> List[str]:
+    """File paths from the diff HEADERS only. Hunk bodies are skipped by their
+    line counts, so a removed line such as `-- comment` or an added `++ x` is
+    never mistaken for a `---`/`+++` header."""
+    lines = text.splitlines()
     paths: List[str] = []
-    for m in re.finditer(r"^\+\+\+ (?:b/)?(\S+)", text, re.M):
-        p = m.group(1)
-        if p != "/dev/null" and p not in paths:
-            paths.append(p)
-    for m in re.finditer(r"^--- (?:a/)?(\S+)", text, re.M):     # deletions
-        p = m.group(1)
-        if p != "/dev/null" and p not in paths:
-            paths.append(p)
+
+    def add(h: str) -> None:
+        tok = h.split()[0] if h.split() else ""
+        if tok.startswith(("a/", "b/")):
+            tok = tok[2:]
+        if tok and tok != "/dev/null" and tok not in paths:
+            paths.append(tok)
+
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        m = _HUNK_RE.match(ln)
+        if m:
+            old = int(m.group(1)) if m.group(1) is not None else 1
+            new = int(m.group(2)) if m.group(2) is not None else 1
+            i += 1
+            while i < len(lines) and (old > 0 or new > 0):
+                c = lines[i][:1]
+                if c == "-":
+                    old -= 1
+                elif c == "+":
+                    new -= 1
+                elif c in (" ", ""):
+                    old -= 1
+                    new -= 1
+                i += 1                       # '\\ No newline...' counts for neither
+            continue
+        if ln.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+            add(ln[4:])
+            add(lines[i + 1][4:])
+            i += 2
+            continue
+        i += 1
     return paths
 
 
@@ -311,6 +343,19 @@ def screen_patch(text: str, allowed: Optional[Set[str]] = None) -> Optional[str]
 # --------------------------------------------------------------------------- #
 # Spec editing
 # --------------------------------------------------------------------------- #
+def _applies_all_patches(prep_body: str) -> bool:
+    """True only if %prep demonstrably applies EVERY PatchN automatically:
+    `%autosetup` without -N, or `%autopatch` without a range/selection. With
+    `-N`, `-m/-M` or explicit patch numbers a new patch would be silently skipped."""
+    for ln in prep_body.splitlines():
+        t = ln.strip()
+        if re.match(r"%autosetup\b", t) and not re.search(r"\s-\w*N", t):
+            return True
+        if re.match(r"%autopatch\b", t) and not re.search(r"\s-\w*[mM]\b|\s\d", t):
+            return True
+    return False
+
+
 def edit_spec(spec: str, patch_name: str) -> str:
     """Add the patch + suffix the Release. Pure function."""
     lines = spec.splitlines(keepends=True)
@@ -343,7 +388,7 @@ def edit_spec(spec: str, patch_name: str) -> str:
         raise SrcpatchError("spec has no %prep section")
     nxt = re.search(r"(?m)^%(build|generate_buildrequires|conf)\b", text[prep.end():])
     prep_body = text[prep.end(): prep.end() + nxt.start()] if nxt else text[prep.end():]
-    if not re.search(r"(?m)^\s*%(autosetup|autopatch)\b", prep_body):
+    if not _applies_all_patches(prep_body):
         if not nxt:
             raise SrcpatchError("cannot find the end of %prep")
         pos = prep.end() + nxt.start()
@@ -643,6 +688,13 @@ def build_rpms(cfg, run: Runner, plan: SpPlan, run_dir: str,
         "set -e; dnf -y install rpm-build dnf-plugins-core >/dev/null; "
         "dnf config-manager --set-enabled crb >/dev/null 2>&1 || true; "
         f"spec=/work/rpmbuild/SPECS/{shlex.quote(specs[0])}; "
+        # Prove %prep really applies our patch (a spec can add a Patch: line that
+        # nothing applies); a build that silently skips it would ship vulnerable code.
+        "rpmbuild -bp --nodeps --define '_topdir /work/rpmbuild' "
+        f"--define 'dist {plan.dist}' \"$spec\" > /work/prep-verify.log 2>&1 || "
+        "{ tail -20 /work/prep-verify.log >&2; exit 1; }; "
+        f"grep -qF -- {shlex.quote(pname)} /work/prep-verify.log || "
+        "{ echo 'the patch was NOT applied by %prep' >&2; exit 42; }; "
         "dnf -y builddep --define '_topdir /work/rpmbuild' "
         f"--define 'dist {plan.dist}' \"$spec\" >/dev/null; "
         f"rpmbuild -bb{nocheck} --define '_topdir /work/rpmbuild' "
@@ -663,10 +715,19 @@ def build_rpms(cfg, run: Runner, plan: SpPlan, run_dir: str,
 
 
 def _sig_ok(rpm_k_output: str, n: int) -> bool:
-    """`rpm -K` prints '... digests signatures OK' per good file."""
-    low = rpm_k_output.lower()
-    return ("not ok" not in low and "bad" not in low
-            and len(re.findall(r"signatures OK", rpm_k_output)) >= n)
+    """`rpm -K` prints '<path>: digests signatures OK' per good file. Judge only
+    the verdict after the last ': ' on each line -- never the path, which may
+    legitimately contain words like 'bad'."""
+    good = 0
+    for line in rpm_k_output.splitlines():
+        if ": " not in line:
+            continue
+        verdict = line.rsplit(": ", 1)[1].strip()
+        if verdict == "digests signatures OK":
+            good += 1
+        else:
+            return False
+    return good >= n
 
 
 def _query_rpm(run: Runner, path: str) -> Pkg:
@@ -749,11 +810,17 @@ def install_plan(cfg, run: Runner, plan: SpPlan, run_dir: str, built: List[str],
     plan.state = "built"
     plan.built = list(paths.values())
     save_plan(run_dir, plan)
-    rc, out, err = run(["dnf", "-y", "install"] + list(paths.values()), 1800)
+    try:
+        rc, out, err = run(["dnf", "-y", "install"] + list(paths.values()), 1800)
+    except SrcpatchError as exc:            # timeout: the transaction may be half done
+        rc, out, err = 1, "", f"transport error: {exc}"
     _step(plan, cb, "dnf install (built rpms)", "ok" if rc == 0 else "failed", err or out)
     good = rc == 0
     if good:
-        now = _installed_now(run)
+        try:
+            now = _installed_now(run)
+        except SrcpatchError:
+            now = {}
         for i in plan.installed:
             if now.get(f"{i['name']}.{i['arch']}") != i["release"] + SUFFIX:
                 good = False
@@ -763,14 +830,39 @@ def install_plan(cfg, run: Runner, plan: SpPlan, run_dir: str, built: List[str],
         plan.state = "installed"
         save_plan(run_dir, plan)
         return True
-    ok = _downgrade(run, plan, origs, cb)
+    ok = _undo_install(run, plan, run_dir, cb)
     plan.state = "rolled-back" if ok else "failed"
     save_plan(run_dir, plan)
     return False
 
 
-def _downgrade(run: Runner, plan: SpPlan, origs: List[str], cb: StepCb) -> bool:
-    rc, out, err = run(["dnf", "-y", "downgrade"] + origs, 1800)
+def _orig_file(run_dir: str, i: Dict[str, str]) -> str:
+    return os.path.join(run_dir, "orig",
+                        f"{i['name']}-{i['version']}-{i['release']}.{i['arch']}.rpm")
+
+
+def _undo_install(run: Runner, plan: SpPlan, run_dir: str, cb: StepCb) -> bool:
+    """Bring every subpackage back to its original build. Only the ones that
+    actually differ are downgraded (dnf refuses a no-op), so this is also safe
+    to retry from an unknown or half-installed state."""
+    try:
+        now = _installed_now(run)
+    except SrcpatchError:
+        now = {}                                  # unknown: downgrade everything
+    differ = [i for i in plan.installed
+              if now.get(f"{i['name']}.{i['arch']}") != i["release"]]
+    if now and not differ:
+        _step(plan, cb, "rollback: nothing to undo", "ok",
+              "every package is already at its original build")
+        return True
+    files = [_orig_file(run_dir, i) for i in (differ or plan.installed)]
+    if not all(os.path.isfile(f) for f in files):
+        _step(plan, cb, "rollback", "failed", "saved original rpms are missing")
+        return False
+    try:
+        rc, out, err = run(["dnf", "-y", "downgrade"] + files, 1800)
+    except SrcpatchError as exc:
+        rc, out, err = 1, "", f"transport error: {exc}"
     _step(plan, cb, "rollback: dnf downgrade (saved originals)",
           "ok" if rc == 0 else "failed", err or out)
     return rc == 0
@@ -778,16 +870,13 @@ def _downgrade(run: Runner, plan: SpPlan, origs: List[str], cb: StepCb) -> bool:
 
 def rollback_run(cfg, run_id: str, run: Runner,
                  cb: StepCb = None) -> Tuple[SpPlan, bool]:
+    """Undo an installed local patch. Also accepts 'failed' and 'built' (an
+    interrupted install or a failed earlier rollback) -- retryable."""
     plan, run_dir = load_plan(cfg, run_id)
-    if plan.state != "installed":
+    if plan.state not in ("installed", "failed", "built"):
         raise SrcpatchError(f"run is '{plan.state}', nothing to roll back")
-    orig = os.path.join(run_dir, "orig")
-    origs = [os.path.join(orig, f"{i['name']}-{i['version']}-{i['release']}.{i['arch']}.rpm")
-             for i in plan.installed]
-    if not all(os.path.isfile(f) for f in origs):
-        raise SrcpatchError("the saved original rpms are missing; cannot roll back")
     plan.steps = []
-    ok = _downgrade(run, plan, origs, cb)
+    ok = _undo_install(run, plan, run_dir, cb)
     plan.state = "rolled-back" if ok else "failed"
     save_plan(run_dir, plan)
     return plan, ok

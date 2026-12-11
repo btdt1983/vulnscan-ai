@@ -65,7 +65,8 @@ Wherever `--min-severity` / `--fail-on` appear, use one of:
 Launch an interactive, menu-driven front-end so you don't have to remember flags.
 It covers **every** command: scan (including the `network` scanner itself),
 compliance, fix, rollback, audit, report, news, info, providers, dashboard,
-`network` (manage authorized scan targets), scheduled, update-oval and setup.
+`network` (manage authorized scan targets), `srcpatch` and `netscaler` (interim
+fixes for CVEs without a vendor patch), scheduled, update-oval and setup.
 
 ```bash
 vulnscan-ai menu     # explicit
@@ -318,6 +319,14 @@ vulnscan-ai scan --compliance stig --sarif stig.sarif
 Ask the AI provider to propose remediation for saved (or freshly scanned)
 findings, then apply with approval. Proposed commands are screened against a
 safety deny-list; nothing runs without confirmation unless `--yes`.
+
+AI calls (`fix`, `scheduled`, the dashboard fix, `netscaler`, `srcpatch`) wait at least
+120 s whatever `timeout` is set to (180 s for a `srcpatch` backport), since reasoning models
+routinely need longer than the 30 s default. After planning, `fix` lists package CVEs that have **no vendor patch** (Red Hat:
+*will not fix* / *fix deferred* / *out of support scope*, or *affected* with no
+advisory or fixed version) and prints the matching
+[`srcpatch`](#srcpatch) command for each. The same hint appears in the report and as a note
+on the dashboard card (the dashboard never runs it; run the command on the host).
 
 Commands run **without a shell** (no injection surface). Creating or replacing a
 file (a systemd drop-in, a new config) is done **structurally**, not with a shell
@@ -839,6 +848,13 @@ only the primary is touched. Runs live in `<state-dir>/netscaler/<run-id>/`.
 > The CLI/output formats are assumed, not yet verified on a real appliance. Run
 > `--check` and `--dry-run` first.
 
+Mitigations may only touch an allow-list of object types (responder/rewrite,
+cs/lb vserver…, vpn/aaa/ssl vserver & profile, `ns feature`, services); everything
+else (users, system, HA/cluster, network, ACL/PBR, authentication, certificates)
+is refused. A plan that screening blocked is shown but never exported or applied.
+A failed health check **or verification command** rolls back and never saves; a
+run left `failed` (e.g. save failed) or `unsaved` can be retried with `--rollback`.
+
 ---
 
 ## `srcpatch`
@@ -882,6 +898,11 @@ build does not cover all subpackages, nothing is installed. A failed install or
 `rpm`/`dnf`, bootloader and SELinux policy are never rebuilt; on a FIPS host
 crypto packages (openssl, gnutls, nss, libgcrypt, …) are export-only.
 
+> The build first proves that `%prep` really applies the patch (a spec can carry a
+> `Patch:` line that nothing applies) and aborts otherwise. A run left `failed` or
+> `built` (interrupted install) can be retried with `--rollback`; only the packages
+> that actually differ from the originals are downgraded.
+>
 > A successful build does **not** prove the CVE is fixed — only the package's own
 > `%check` ran. The result is locally patched and unsupported by the vendor.
 > Run state is kept in `<state-dir>/srcpatch/<run-id>/`.

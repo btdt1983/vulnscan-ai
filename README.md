@@ -28,6 +28,7 @@ queries vulnerability websites (Red Hat Security Data API, NIST NVD).
 |---|---|
 | Language | Python 3 (ships on RHEL; no mandatory 3rd-party deps) |
 | Scanners | CVE: `dnf`/RHSA, OpenSCAP/OVAL, NVD/Red Hat feeds. Hardening/exposure: `ssh`, `systemd`, `ports`, `webroot`, `container`. Runtime posture: `effective` (reboot/restart still pending). Crypto posture: `fips` (FIPS-mode & crypto-policy gaps). Remote exposure: `network` (nmap against an authorized target allow-list) |
+| No-patch hints | `fix`, the report and the dashboard flag package CVEs the vendor will not/has not yet fixed and print the matching `srcpatch` command (never for kernel/glibc/systemd/rpm/dnf). AI calls wait at least 120 s regardless of `timeout` (180 s for `srcpatch` backports) |
 | No-patch fix (open source) | `srcpatch`: for an installed package whose CVE has no vendor update, takes the upstream fix (applied as-is, or AI-backported to your exact source version), builds it in a container and installs it with rollback; never writes a fix from scratch, never touches core/FIPS-crypto packages |
 | No-patch mitigation | `netscaler`: for a NetScaler CVE without a patch, the AI reads the advisory + your redacted config over SSH and proposes a config mitigation — do it yourself or let the tool apply it, with automatic rollback (never upgrades firmware) |
 | Prioritisation | **CISA KEV** (actively exploited) + **EPSS** exploit-probability on every finding |

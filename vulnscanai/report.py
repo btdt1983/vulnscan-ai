@@ -22,7 +22,7 @@ from typing import Dict, List, Tuple
 
 from . import export
 from .fips import status_line
-from .models import ComplianceReport, Finding, severity_rank
+from .models import ComplianceReport, Finding, no_patch_hint, severity_rank
 from .pdfwriter import PdfBuilder
 
 try:  # reportlab is optional
@@ -107,6 +107,9 @@ def build_blocks(findings: List[Finding], hostname: str, generated: str) -> List
             meta += f"  |  Vendor: {f.vendor_fix_state}"
         if f.target:
             meta += f"  |  Target host: {f.target}"
+        hint = no_patch_hint(f)
+        if hint:
+            meta += f"  |  No vendor patch; interim fix: {hint}"
         blocks.append({"t": "meta", "text": meta})
         if f.description:
             blocks.append({"t": "para", "text": f.description[:1200]})

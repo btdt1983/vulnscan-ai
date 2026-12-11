@@ -211,13 +211,23 @@ def redact_config(text: str) -> Tuple[str, int]:
 # --------------------------------------------------------------------------- #
 _ALLOWED_VERBS = {"set", "unset", "enable", "disable", "add", "rm", "bind",
                   "unbind"}
-# Objects that can lock the operator out, change identity/cluster state or
-# touch the OS. Never proposable, whatever the verb.
-_DENY_OBJECT = re.compile(
+# Mitigations may only touch these object types (allow-list). Everything else
+# -- users, system, HA/cluster, network/routing/ACL objects, authentication, AAA
+# users, certificates, licences -- is export-only.
+_ALLOWED_OBJECT = re.compile(
     r"^(?:set|unset|enable|disable|add|rm|bind|unbind)\s+"
-    r"(?:system\b|ns\s+ip6?\b|ns\s+config\b|ns\s+rpcnode\b|ns\s+hostname\b|"
-    r"ha\b|cluster\b|ssh\b|ns\s+acls?6?\b|route6?\b|interface\b|channel\b|"
-    r"vlan\b|file\b|ns\s+license\b|ns\s+mode\b)", re.I)
+    r"(?:responder\s+(?:policy|action|global|param)|"
+    r"rewrite\s+(?:policy|action|global|param)|"
+    r"(?:cs|lb)\s+(?:vserver|policy|action|monitor|parameter)|"
+    r"vpn\s+(?:vserver|parameter|sessionPolicy|sessionAction)|"
+    r"aaa\s+(?:parameter|vserver)|"
+    r"ssl\s+(?:vserver|profile|parameter|cipher|policy|action)|"
+    r"ns\s+(?:feature|httpProfile|tcpProfile|httpParam)\b|"
+    r"service(?:Group)?)\b", re.I)
+# Belt and braces: never, whatever the object.
+_DENY_OBJECT = re.compile(
+    r"^(?:\w+)\s+(?:system\b|ns\s+(?:ip6?|config|rpcnode|hostname|license|mode)\b|"
+    r"ha\b|cluster\b|ssh\b|route6?\b|interface\b|channel\b|vlan\b|file\b)", re.I)
 _FORBIDDEN_ANYWHERE = re.compile(
     r"(?i)\b(?:shell|reboot|shutdown|batch|install|upgrade|clear|save|"
     r"stat\s+system)\b")
@@ -237,16 +247,26 @@ def screen_ns_command(cmd: str) -> Optional[str]:
         return f"verb '{verb}' is not an allowed configuration verb"
     if _DENY_OBJECT.match(cmd):
         return "touches management/identity/network-critical objects"
-    in_q, prev = False, ""
+    if not _ALLOWED_OBJECT.match(cmd):
+        return "object type is not on the mitigation allow-list"
+    in_q = False
     outside_buf: List[str] = []
-    for ch in cmd:
-        if ch == '"' and prev != "\\":
-            in_q = not in_q
-        elif not in_q:
-            if ch in ";|&<>(){}\\'":
-                return f"unquoted shell metacharacter {ch!r}"
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if in_q:
+            if ch == "\\":
+                i += 2                  # an escaped character inside quotes
+                continue
+            if ch == '"':
+                in_q = False
+        elif ch == '"':
+            in_q = True
+        elif ch in ";|&<>(){}\\'":
+            return f"unquoted shell metacharacter {ch!r}"
+        else:
             outside_buf.append(ch)
-        prev = ch
+        i += 1
     if in_q:
         return "unbalanced double quote"
     if _FORBIDDEN_ANYWHERE.search("".join(outside_buf)):
@@ -269,7 +289,11 @@ a fixed build number or a command you are not sure exists.
 - Check the redacted running configuration: if the vulnerable feature is not \
 configured/exposed, say so (fix_type "none").
 - Commands are NetScaler CLI commands, one per list item, using only the verbs \
-set, unset, enable, disable, add, rm, bind, unbind. Never use shell, reboot, \
+set, unset, enable, disable, add, rm, bind, unbind on ONLY these objects: \
+responder/rewrite policy|action|global|param, cs/lb vserver|policy|action|\
+monitor|parameter, vpn vserver|parameter|sessionPolicy|sessionAction, aaa \
+parameter|vserver, ssl vserver|profile|parameter|cipher|policy|action, ns \
+feature|httpProfile|tcpProfile|httpParam, service, serviceGroup. Never use shell, reboot, \
 upgrade, install, `save ns config`, users/system/ha/cluster/network objects, or \
 any shell metacharacter (; | & ` $( ) redirects). Policy expressions may use \
 double quotes.
@@ -467,7 +491,11 @@ def list_runs(cfg) -> List[NsPlan]:
 
 
 def export_batch(plan: NsPlan, run_dir: str) -> Tuple[str, str]:
-    """Write apply.batch + rollback.batch for manual use (`batch -f <file>`)."""
+    """Write apply.batch + rollback.batch for manual use (`batch -f <file>`).
+    Never for a plan that screening blocked: the operator would run exactly what
+    the allow-list stopped."""
+    if plan.blocked:
+        raise NetscalerError("not exporting a blocked plan: " + "; ".join(plan.blocked))
     def write(name: str, header: str, cmds: List[str]) -> str:
         p = os.path.join(run_dir, name)
         with open(p, "w", encoding="utf-8") as fh:
@@ -494,42 +522,58 @@ def _step(plan: NsPlan, on_step: StepCb, command: str, status: str,
     return res
 
 
+def _ok(rc: int, out: str) -> bool:
+    return rc == 0 and not re.search(r"^\s*ERROR:", out, re.M)
+
+
+def _exec(run: Runner, plan: NsPlan, on_step: StepCb, command: str,
+          label: Optional[str] = None) -> bool:
+    """Run one command, record it. A transport failure (ssh timeout, no ssh) is
+    a failed step, never an escaping exception: callers must be able to roll back."""
+    try:
+        rc, out, err = run(plan.host, command)
+    except NetscalerError as exc:
+        _step(plan, on_step, label or command, "failed", f"transport error: {exc}")
+        return False
+    good = _ok(rc, out)
+    _step(plan, on_step, label or command, "ok" if good else "failed", err or out)
+    return good
+
+
 def _run_cmds(run: Runner, host: str, cmds: List[str], plan: NsPlan,
               on_step: StepCb) -> int:
     """Run commands in order, stopping at the first failure. Returns how many
     SUCCEEDED (so a rollback only undoes what was actually applied)."""
     done = 0
     for c in cmds:
-        rc, out, err = run(host, c)
-        bad = rc != 0 or bool(re.search(r"^\s*ERROR:", out, re.M))
-        _step(plan, on_step, c, "failed" if bad else "ok", (err or out))
-        if bad:
+        if not _exec(run, plan, on_step, c):
             break
         done += 1
     return done
 
 
 def _rollback(run: Runner, plan: NsPlan, on_step: StepCb,
-              applied: Optional[int] = None, uncertain: bool = False) -> bool:
+              applied: Optional[int] = None, uncertain: bool = False,
+              best_effort: bool = False) -> bool:
     """Undo the first `applied` commands (default: all), newest first. A failing
     inverse is recorded but does NOT stop the remaining ones. With `uncertain`,
     the inverse of the command that failed is also tried best-effort (an SSH
-    error does not prove it never took effect); its failure is not fatal."""
+    error does not prove it never took effect). With `best_effort` (a retry
+    from an unknown state) no inverse failure counts. The caller sets the
+    run state."""
     n = len(plan.rollback_commands) if applied is None else applied
-    todo = [(c, True) for c in plan.rollback_commands[:n]]
+    todo = [(c, not best_effort) for c in plan.rollback_commands[:n]]
     if uncertain and n < len(plan.rollback_commands):
         todo.append((plan.rollback_commands[n], False))
     ok = True
     for c, required in reversed(todo):
-        rc, out, err = run(plan.host, c)
-        bad = rc != 0 or bool(re.search(r"^\s*ERROR:", out, re.M))
-        _step(plan, on_step, "rollback: " + c,
-              ("failed" if required else "skipped") if bad else "ok",
-              (err or out))
-        ok = ok and not (bad and required)
-    if ok:
-        plan.state = "rolled-back"
+        good = _exec(run, plan, on_step, c, "rollback: " + c)
+        ok = ok and (good or not required)
     return ok
+
+
+def _save(run: Runner, plan: NsPlan, on_step: StepCb) -> bool:
+    return _exec(run, plan, on_step, "save ns config")
 
 
 def apply_plan(cfg, plan: NsPlan, run_dir: str, run: Runner, *,
@@ -570,26 +614,27 @@ def apply_plan(cfg, plan: NsPlan, run_dir: str, run: Runner, *,
 
     if getattr(cfg, "netscaler_appliance_backup", True):
         plan.backup_name = "vulnscan-" + time.strftime("%Y%m%d%H%M%S")
-        rc, out, err = run(host, f"create system backup {plan.backup_name} "
-                                 f"-level basic")
-        bad = rc != 0 or bool(re.search(r"^\s*ERROR:", out, re.M))
-        _step(plan, on_step, "create system backup", "failed" if bad else "ok",
-              err or out)
-        if bad:
+        if not _exec(run, plan, on_step,
+                     f"create system backup {plan.backup_name} -level basic",
+                     "create system backup"):
             plan.state = "failed"
             save_plan(run_dir, plan)
             return False
 
     plan.state = "applied"
     save_plan(run_dir, plan)             # record intent BEFORE changing anything
+
+    def undo(applied: Optional[int] = None, uncertain: bool = False) -> bool:
+        ok = _rollback(run, plan, on_step, applied=applied, uncertain=uncertain)
+        plan.state = "rolled-back" if ok else "failed"
+        save_plan(run_dir, plan)
+        return False
+
     done = _run_cmds(run, host, plan.commands, plan, on_step)
     if done < len(plan.commands):
         _step(plan, on_step, "apply", "failed",
               f"{done}/{len(plan.commands)} applied; rolling those back")
-        ok = _rollback(run, plan, on_step, applied=done, uncertain=True)
-        plan.state = "rolled-back" if ok else "failed"
-        save_plan(run_dir, plan)
-        return False
+        return undo(applied=done, uncertain=True)
 
     try:
         after = health_snapshot(run, host)
@@ -599,43 +644,45 @@ def apply_plan(cfg, plan: NsPlan, run_dir: str, run: Runner, *,
     _step(plan, on_step, "health check (after)", "failed" if problem else "ok",
           problem or json.dumps(after))
     if not problem and plan.verification:
-        rc, out, err = run(host, plan.verification)
-        _step(plan, on_step, plan.verification, "ok" if rc == 0 else "failed",
-              out or err)
+        if not _exec(run, plan, on_step, plan.verification):
+            problem = "the verification command failed"
     if problem:
-        ok = _rollback(run, plan, on_step)
-        plan.state = "rolled-back" if ok else "failed"
+        return undo()
+
+    if not _save(run, plan, on_step):
+        plan.state = "failed"            # live but unsaved: `--rollback` can undo it
         save_plan(run_dir, plan)
         return False
-
-    rc, out, err = run(host, "save ns config")
-    saved = rc == 0 and not re.search(r"^\s*ERROR:", out, re.M)
-    _step(plan, on_step, "save ns config", "ok" if saved else "failed", out or err)
-    plan.state = "applied" if saved else "failed"
+    plan.state = "applied"
     save_plan(run_dir, plan)
-    return saved
+    return True
 
 
 def rollback_run(cfg, run_id: str, run: Runner,
                  on_step: StepCb = None) -> Tuple[NsPlan, bool]:
-    """Undo a previously applied mitigation (inverse commands, then save)."""
+    """Undo a mitigation (inverse commands, then save). Accepts 'applied', and
+    'failed' (live state unknown: inverses are best-effort) and 'unsaved' (the
+    inverses already ran; only the save is retried)."""
     plan, run_dir = load_plan(cfg, run_id)
     if not is_authorized(cfg, plan.host):
         raise NetscalerError(f"{plan.host} is not in netscaler_targets")
-    if plan.state != "applied":
+    if plan.state not in ("applied", "failed", "unsaved"):
         raise NetscalerError(f"run is '{plan.state}', nothing to roll back")
     for c in plan.rollback_commands:
         why = screen_ns_command(c)
         if why:
             raise NetscalerError(f"`{c}` rejected: {why}")
     plan.steps = []
-    ok = _rollback(run, plan, on_step)
-    if ok:
-        rc, out, err = run(plan.host, "save ns config")
-        ok = rc == 0 and not re.search(r"^\s*ERROR:", out, re.M)
-        _step(plan, on_step, "save ns config", "ok" if ok else "failed", out or err)
-    else:
+    undone = True
+    if plan.state != "unsaved":
+        undone = _rollback(run, plan, on_step, best_effort=plan.state == "failed")
+    if not undone:
         plan.state = "failed"
+        ok = False
+    elif _save(run, plan, on_step):
+        plan.state, ok = "rolled-back", True
+    else:
+        plan.state, ok = "unsaved", False   # undone in running config, save pending
     save_plan(run_dir, plan)
     return plan, ok
 
