@@ -3,7 +3,7 @@ _vulnscan_ai() {
     local cur prev cmds global i cmd opts
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    cmds="menu info scan fix rollback report providers setup update-oval scheduled dashboard audit news network"
+    cmds="menu info scan fix rollback report providers setup update-oval scheduled dashboard audit news network netscaler srcpatch"
     global="--help --version --no-banner --config --state-dir --provider --model"
 
     # value completions that depend on the previous word
@@ -32,7 +32,7 @@ _vulnscan_ai() {
     cmd=""
     for ((i=1; i<COMP_CWORD; i++)); do
         case "${COMP_WORDS[i]}" in
-            menu|info|scan|fix|rollback|report|providers|setup|update-oval|scheduled|dashboard|audit|news|network)
+            menu|info|scan|fix|rollback|report|providers|setup|update-oval|scheduled|dashboard|audit|news|network|netscaler|srcpatch)
                 cmd="${COMP_WORDS[i]}"; break;;
         esac
     done
@@ -52,6 +52,8 @@ _vulnscan_ai() {
         audit)     opts="--limit --json";;
         news)      opts="--source --refresh --limit";;
         network)   opts="--add --remove --list --ports";;
+        srcpatch)  opts="--package --cve --patch-url --patch-file --advisory-file --dry-run --rollback --runs";;
+        netscaler) opts="--add --remove --set-user --set-key --host --check --cve --advisory-file --dry-run --rollback --runs";;
         setup)     opts="--update";;
         *)         opts="";;
     esac

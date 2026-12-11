@@ -10,7 +10,7 @@
 
 Name:           vulnscan-ai
 Epoch:          1
-Version:        0.4.19
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        RHEL vulnerability scanner with AI-assisted, approval-gated remediation
 
@@ -120,6 +120,29 @@ install -d -m0750 %{buildroot}%{_sharedstatedir}/%{name}/reports
 %systemd_postun_with_restart %{name}-dashboard.service
 
 %changelog
+* Fri Dec 11 2026 vulnscan-ai <noreply@example.invalid> - 1:0.5.0-1
+- New: `netscaler` command, a mitigation planner for NetScaler (Citrix
+  ADC / Gateway) CVEs that have no patch yet. Over SSH (key/agent only,
+  allow-listed hosts) it reads the vendor advisory plus the appliance's
+  redacted running config (shared with an external AI only after explicit
+  consent) and proposes a configuration mitigation with an inverse command
+  per step. Choose: export a batch + rollback file, let the tool apply it,
+  or skip. Apply saves the config locally, takes an appliance backup,
+  health-checks, rolls back on any failure and saves only after a clean
+  check. Commands are screened against an allow-list of config verbs;
+  firmware is never upgraded; HA primary only.
+- NetScaler CLI/output formats are assumed, not yet verified on a real
+  appliance; run `netscaler --check` and `--dry-run` first.
+- New: `srcpatch` command, an interim local fix for an installed open-source
+  package whose CVE has no vendor update. It takes the upstream fix (NVD
+  commit links, --patch-url or --patch-file), fetches the exact
+  signature-checked source rpm, unpacks it in a podman container and, if the
+  patch does not apply cleanly, lets the AI backport it (after consent). The
+  diff is screened; the build runs in the container with the installed dist
+  tag and Release suffix .vulnscan1 so a later vendor build supersedes it.
+  Install saves the original rpms of every subpackage first and rolls back
+  with dnf downgrade. Core system packages are never rebuilt; crypto
+  packages are export-only on a FIPS host. Never writes a fix from scratch.
 * Fri Nov 27 2026 vulnscan-ai <noreply@example.invalid> - 1:0.4.19-1
 - Fix: the kimi provider no longer sends `temperature`. Moonshot fixes it
   at 1.0 for the K3 series and documents an error for any other value, so

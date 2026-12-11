@@ -1099,6 +1099,403 @@ def cmd_network(cfg: Config, args) -> int:
     return 0
 
 
+def _ns_advisory_text(cfg, cve: str, path: Optional[str]) -> str:
+    """Advisory grounding: an operator-supplied file (vendor bulletin text) plus
+    the public NVD description, best-effort. Only the CVE id leaves the host."""
+    parts: List[str] = []
+    if path:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            parts.append(fh.read(60000))
+    try:
+        from . import http
+        headers = {"apiKey": cfg.nvd_api_key} if cfg.nvd_api_key else {}
+        data = http.get_json(f"{cfg.nvd_api}?cveId={cve}", headers=headers,
+                             timeout=cfg.timeout)
+        for v in (data.get("vulnerabilities") or [])[:1]:
+            for d in (v.get("cve", {}).get("descriptions") or []):
+                if d.get("lang") == "en":
+                    parts.append("NVD: " + str(d.get("value", "")))
+                    break
+    except Exception as exc:  # noqa: BLE001 -- NVD is optional grounding
+        _eprint(f"  ! NVD description unavailable ({exc}); using supplied text only")
+    return "\n\n".join(parts)
+
+
+def _ns_print_plan(plan) -> None:
+    print(f"\n  CVE        : {plan.cve}   host: {plan.host}")
+    print(f"  Fix type   : {plan.fix_type}   (risk: {plan.risk}, "
+          f"confidence: {plan.confidence:.2f}, model: {plan.provider}/{plan.model})")
+    if plan.summary:
+        print(f"  Summary    : {plan.summary}")
+    if plan.explanation:
+        print(f"  Explanation: {plan.explanation}")
+    if plan.fixed_in:
+        print(f"  Fixed in   : {plan.fixed_in}  (as stated in the advisory text -- verify)")
+    for i, c in enumerate(plan.commands):
+        inv = plan.rollback_commands[i] if i < len(plan.rollback_commands) else "?"
+        print(f"  [{i + 1}] {c}\n      undo: {inv}")
+    for b in plan.blocked:
+        print(f"  ! blocked: {b}")
+    if plan.requires_downtime:
+        print("  ! the advisory/AI indicates this may cause downtime")
+
+
+def cmd_netscaler(cfg: Config, args) -> int:
+    """NetScaler mitigation planner (SSH). See vulnscanai/netscaler.py."""
+    from . import audit, netscaler as ns
+    from .models import Finding, Remediation
+
+    if args.set_user or args.set_key:
+        upd: Dict[str, object] = {}
+        if args.set_user:
+            upd["netscaler_user"] = args.set_user
+        if args.set_key:
+            upd["netscaler_key"] = os.path.expanduser(args.set_key)
+        print(f"Saved to {cfg.write_user_config(upd)}")
+        return 0
+    if args.add or args.remove:
+        targets = list(cfg.netscaler_targets)
+        for t in (args.add or []):
+            t = t.strip()
+            if not ns.valid_host(t):
+                _eprint(f"  ! invalid host (single hostname/IP only), skipping: {t}")
+            elif t not in targets:
+                targets.append(t)
+        for t in (args.remove or []):
+            if t.strip() in targets:
+                targets.remove(t.strip())
+        print(f"Authorized netscaler_targets: {targets or '(none)'}")
+        print("Only add appliances you administer. SSH keys/agent only; no password is stored.")
+        print(f"Saved to {cfg.write_user_config({'netscaler_targets': targets})}")
+        return 0
+    if args.runs:
+        runs = ns.list_runs(cfg)
+        if not runs:
+            print("No NetScaler runs recorded.")
+        for p in runs:
+            print(f"  {p.run_id}  [{p.state}]  {p.cve}  {p.host}  {p.summary[:60]}")
+        return 0
+
+    run = ns.make_runner(cfg)
+    if args.rollback:
+        plan, ok = ns.rollback_run(cfg, args.rollback, run,
+                                   on_step=lambda r: print(f"    [{r['status']}] {r['command']}"))
+        audit.record(cfg, Finding(source="netscaler", title=f"{plan.cve} mitigation",
+                                  target=plan.host, cve_ids=[plan.cve],
+                                  remediation=Remediation(
+                                      applied=False, rolled_back=ok,
+                                      apply_results=list(plan.steps))),
+                     event="rollback", source="cli")
+        print("Rollback complete and saved." if ok else
+              "Rollback FAILED -- restore manually from the run directory / appliance backup.")
+        return 0 if ok else 1
+
+    if not args.host:
+        print(f"netscaler_targets: {cfg.netscaler_targets or '(none configured)'}")
+        print(f"netscaler_user:    {cfg.netscaler_user}")
+        print(f"netscaler_key:     {cfg.netscaler_key or '(ssh-agent / default keys)'}")
+        print("Probe:   vulnscan-ai netscaler --host H --check")
+        print("Plan:    vulnscan-ai netscaler --host H --cve CVE-YYYY-NNNN [--advisory-file F]")
+        return 0
+    host = args.host.strip()
+    if not ns.valid_host(host):
+        _eprint(f"invalid host: {host!r}")
+        return 2
+    if not ns.is_authorized(cfg, host):
+        _eprint(f"{host} is not in netscaler_targets. Authorize it first:\n"
+                f"  vulnscan-ai netscaler --add {host}")
+        return 2
+
+    if args.check:
+        info = ns.check(host, run)
+        print(f"  {info['version'] or '(version not parsed)'}")
+        print(f"  release {info['release'] or '?'}  build {info['build'] or '?'}  HA role: {info['ha']}")
+        print("  SSH reaches the NetScaler CLI: OK")
+        return 0
+
+    cve = (args.cve or "").strip().upper()
+    if not ns.CVE_RE.match(cve):
+        _eprint("give the vulnerability with --cve CVE-YYYY-NNNN")
+        return 2
+    provider = get_provider(args.provider or cfg.provider, args.model or cfg.model,
+                            timeout=max(cfg.timeout, 120), effort=cfg.claude_effort)
+    if not provider.available():
+        _eprint(f"AI provider {provider.name!r} is not available (no API key?).")
+        return 2
+
+    info = ns.check(host, run)
+    print(f"  {info['version']}  (HA role: {info['ha']})")
+    advisory = _ns_advisory_text(cfg, cve, args.advisory_file)
+    config_text: Optional[str] = None
+    if provider.name != "local":
+        print(f"\n  The AI provider '{provider.name}' is an EXTERNAL service.")
+        print("  It will receive: the CVE text, the NetScaler version, and (if you agree)")
+        print("  the running configuration with passwords/keys/secrets redacted.")
+        print("  IP addresses, vserver and policy names stay in. Review before agreeing.")
+    if sys.stdin.isatty():
+        while True:
+            ans = input("  Share redacted running config with the AI? "
+                        "[y]es / [v]iew first / [n]o, advisory+version only: ").strip().lower()
+            if ans in ("v", "view"):
+                red, n = ns.prepare_config_for_ai(ns.fetch_config(host, run))
+                print(red)
+                print(f"  --- {n} secret value(s) redacted ---")
+                continue
+            if ans in ("y", "yes"):
+                config_text, n = ns.prepare_config_for_ai(ns.fetch_config(host, run))
+                print(f"  ({n} secret value(s) redacted)")
+            break
+    elif provider.name == "local":
+        config_text, _ = ns.prepare_config_for_ai(ns.fetch_config(host, run))
+
+    plan = ns.propose(provider, host, cve, ns.parse_version(info["version"]),
+                      info["ha"], advisory, config_text)
+    run_id, run_dir = ns.new_run_dir(cfg, host)
+    plan.run_id = run_id
+    ns.save_plan(run_dir, plan)
+    _ns_print_plan(plan)
+    print(f"\n  Run id: {run_id}   (saved in {run_dir})")
+
+    if plan.fix_type == "firmware_upgrade":
+        print("\n  No configuration mitigation: this needs the vendor's fixed build. "
+              "vulnscan-ai never upgrades firmware -- follow the Citrix/NetScaler bulletin.")
+        return 0
+    if plan.fix_type == "none" or not plan.commands:
+        print("\n  Nothing to change on this appliance.")
+        return 0
+    apply_f, rollback_f = ns.export_batch(plan, run_dir)
+    if not sys.stdin.isatty():
+        print(f"\n  Non-interactive: nothing applied. Exported:\n    {apply_f}\n    {rollback_f}")
+        return 0
+    print("\n  [1] do it yourself (exported batch + rollback files)")
+    print("  [2] let vulnscan-ai apply it (with automatic rollback)"
+          + ("" if plan.auto_applicable else "   -- UNAVAILABLE for this plan"))
+    print("  [3] skip")
+    choice = input("  Choose [1/2/3]: ").strip()
+    if choice == "1":
+        print(f"\n  Apply with:    batch -fileName {apply_f}  (after copying it to the appliance)")
+        print(f"  Roll back with: {rollback_f}\n  Then persist with `save ns config`.")
+        return 0
+    if choice != "2" or not plan.auto_applicable:
+        print("  Skipped." if choice != "2" else "  Cannot auto-apply this plan; use option 1.")
+        return 0
+    print(f"\n  This changes the LIVE configuration of {host}.")
+    if input(f"  Type the hostname ({host}) to confirm: ").strip() != host:
+        print("  Not confirmed; nothing changed.")
+        return 1
+    dry = args.dry_run or cfg.dry_run
+    ok = ns.apply_plan(cfg, plan, run_dir, run, dry_run=dry,
+                       on_step=lambda r: print(f"    [{r['status']}] {r['command']}"
+                                               + (f"  {str(r['detail'])[:100]}" if r.get('detail') else "")))
+    ns.save_plan(run_dir, plan)
+    audit.record(cfg, Finding(source="netscaler", title=f"{cve} mitigation",
+                              target=host, cve_ids=[cve],
+                              remediation=Remediation(
+                                  applied=ok and plan.state == "applied",
+                                  rolled_back=plan.state == "rolled-back",
+                                  commands=list(plan.commands),
+                                  apply_results=list(plan.steps))),
+                 event="apply", source="cli", dry_run=dry)
+    if ok:
+        print("\n  Done." if not dry else "\n  Dry run complete; nothing executed.")
+        if not dry:
+            print(f"  Undo later with:  vulnscan-ai netscaler --rollback {run_id}")
+        return 0
+    print(f"\n  FAILED; state: {plan.state}. "
+          + ("Changes were rolled back." if plan.state == "rolled-back"
+             else f"CHECK THE APPLIANCE; saved config in {run_dir}"))
+    return 1
+
+
+def cmd_srcpatch(cfg: Config, args) -> int:
+    """Open-source backport planner. See vulnscanai/srcpatch.py."""
+    from . import audit, srcpatch as sp
+    from .fips import fips_enabled
+    from .models import Finding, Remediation
+
+    run = sp.make_runner()
+    step = lambda r: print(f"    [{r['status']}] {r['command']}")  # noqa: E731
+    if args.runs:
+        runs = sp.list_runs(cfg)
+        if not runs:
+            print("No srcpatch runs recorded.")
+        for p in runs:
+            print(f"  {p.run_id}  [{p.state}]  {p.cve}  {p.srcnvr}")
+        return 0
+    if args.rollback:
+        plan, ok = sp.rollback_run(cfg, args.rollback, run, step)
+        audit.record(cfg, Finding(source="srcpatch", title=f"{plan.cve} local patch",
+                                  cve_ids=[plan.cve], package=plan.package,
+                                  remediation=Remediation(applied=False, rolled_back=ok,
+                                                          apply_results=list(plan.steps))),
+                     event="rollback", source="cli")
+        print("Rolled back to the original packages." if ok else
+              "Rollback FAILED -- reinstall the saved rpms in the run directory manually.")
+        return 0 if ok else 1
+
+    cve = (args.cve or "").strip().upper()
+    if not args.package or not sp.CVE_RE.match(cve):
+        _eprint("usage: vulnscan-ai srcpatch --package NAME --cve CVE-YYYY-NNNN "
+                "[--patch-url URL] [--patch-file FILE]")
+        return 2
+    inst, subs = sp.resolve_installed(run, args.package)
+    srcname, ver, rel = sp.srpm_nvr(inst.srpm)
+    fips = fips_enabled()
+    pol, why = sp.package_policy(srcname, fips)
+    if pol == "blocked":
+        _eprint(f"refusing: {why}")
+        return 2
+    plan = sp.SpPlan(package=args.package, srcname=srcname,
+                     srcnvr=f"{srcname}-{ver}-{rel}", cve=cve, dist=sp.dist_of(rel),
+                     installed=[{**vars(p)} for p in subs], export_only=why)
+    print(f"  {inst.nvra}  (source {plan.srcnvr}, {len(subs)} subpackage(s), dist {plan.dist})")
+    if why:
+        print(f"  ! export-only: {why}")
+
+    # --- upstream patch ------------------------------------------------------
+    texts: List[str] = []
+    origin = "upstream-direct"
+    if args.patch_file:
+        with open(args.patch_file, "r", encoding="utf-8", errors="replace") as fh:
+            texts.append(fh.read(sp.MAX_PATCH_BYTES + 1))
+        origin = "user-file"
+    urls = list(args.patch_url or [])
+    if not urls and not args.patch_file:
+        try:
+            urls = sp.commit_patch_urls(sp.nvd_references(cfg, cve))
+        except Exception as exc:  # noqa: BLE001
+            _eprint(f"  ! NVD references unavailable ({exc})")
+    for u in urls:
+        try:
+            texts.append(sp.fetch_patch(u))
+            plan.patch_urls.append(u)
+            print(f"  upstream patch: {u}")
+        except Exception as exc:  # noqa: BLE001
+            _eprint(f"  ! {u}: {exc}")
+    if not texts:
+        print("\n  No upstream fix found. Supply one with --patch-url / --patch-file.\n"
+              "  vulnscan-ai never invents a security fix from scratch.")
+        return 1
+    upstream, kept, dropped = sp.filter_patch("\n".join(texts))
+    if dropped:
+        print(f"  (ignored test/doc files: {', '.join(dropped[:6])})")
+    why = sp.screen_patch(upstream)
+    if why:
+        _eprint(f"  upstream patch rejected: {why}")
+        return 1
+
+    # --- source tree + apply -------------------------------------------------
+    run_id, run_dir = sp.new_run_dir(cfg, args.package)
+    plan.run_id = run_id
+    try:
+        tree = sp.prepare_source(cfg, run, plan, run_dir, step)
+    except sp.SrcpatchError as exc:
+        _eprint(f"  ! {exc}")
+        sp.save_plan(run_dir, plan)
+        return 1
+    uf = os.path.join(run_dir, "upstream.patch")
+    with open(uf, "w", encoding="utf-8") as fh:
+        fh.write(upstream if upstream.endswith("\n") else upstream + "\n")
+    ok, msg = sp.apply_check(run, tree, uf)
+    if ok:
+        plan.patch_text, plan.patch_origin = upstream, origin
+        plan.patch_files = sp.patch_paths(upstream)
+        plan.summary = f"upstream fix for {cve} applies cleanly (no fuzz)"
+        print("  The upstream patch applies cleanly to this source version.")
+    else:
+        print("  The upstream patch does not apply as-is; a backport is needed.")
+        provider = get_provider(args.provider or cfg.provider, args.model or cfg.model,
+                                timeout=max(cfg.timeout, 180), effort=cfg.claude_effort)
+        if not provider.available():
+            _eprint(f"  AI provider {provider.name!r} is unavailable; exporting the upstream patch.")
+            plan.patch_text = upstream
+            sp.export_patch(plan, run_dir)
+            sp.save_plan(run_dir, plan)
+            return 1
+        if provider.name != "local":
+            print(f"  '{provider.name}' is an EXTERNAL service. It would receive: the CVE text,")
+            print("  the upstream patch and the current source of the files it touches.")
+        if not sys.stdin.isatty() or input("  Send these to the AI? [y/N]: ").strip().lower() != "y":
+            print("  Not sent. Upstream patch exported; nothing built.")
+            plan.patch_text = upstream
+            print(f"  {sp.export_patch(plan, run_dir)}")
+            sp.save_plan(run_dir, plan)
+            return 0
+        advisory = _ns_advisory_text(cfg, cve, args.advisory_file)
+        try:
+            good = sp.ai_backport(provider, run, tree, run_dir, cve, advisory,
+                                  upstream, kept, plan)
+        except sp.SrcpatchError as exc:
+            _eprint(f"  ! {exc}")
+            good = False
+        if not good:
+            print("  The AI could not produce a verified backport. Upstream patch exported.")
+            plan.patch_text = upstream
+            print(f"  {sp.export_patch(plan, run_dir)}")
+            sp.save_plan(run_dir, plan)
+            return 1
+    sp.save_plan(run_dir, plan)
+    exported = sp.export_patch(plan, run_dir)
+    print(f"\n  Patch ({plan.patch_origin}, files: {', '.join(plan.patch_files)})")
+    if plan.summary:
+        print(f"  {plan.summary}")
+    if plan.explanation:
+        print(f"  {plan.explanation}")
+    print(f"  Saved: {exported}\n  Run id: {run_id}")
+    print("\n  NOTE: a successful build does not prove the CVE is fixed (only the "
+          "package's own %check runs). The result is locally patched and "
+          "vendor-unsupported; a later vendor build supersedes it.")
+    if not sys.stdin.isatty():
+        return 0
+    can = not plan.export_only
+    print("\n  [1] do it yourself (patch exported)")
+    print("  [2] build in a container and install (with rollback)"
+          + ("" if can else "   -- UNAVAILABLE: " + plan.export_only))
+    print("  [3] skip")
+    choice = input("  Choose [1/2/3]: ").strip()
+    if choice != "2" or not can:
+        print("  Done." if choice == "1" else "  Skipped." if choice != "2"
+              else "  Install is not allowed for this package; use option 1.")
+        return 0
+    try:
+        built = sp.build_rpms(cfg, run, plan, run_dir, step)
+        sp.check_built_set(run, plan, built)
+    except sp.SrcpatchError as exc:
+        _eprint(f"  ! {exc}")
+        sp.save_plan(run_dir, plan)
+        return 1
+    print(f"\n  Built {len(built)} rpm(s). This REPLACES the installed {args.package} "
+          f"packages on this host.")
+    if input(f"  Type the package name ({args.package}) to install: ").strip() != args.package:
+        print("  Not confirmed; nothing installed. Built rpms are in the run directory.")
+        return 0
+    dry = args.dry_run or cfg.dry_run
+    if dry:
+        print("  Dry run: stopping before the install.")
+        return 0
+    try:
+        good = sp.install_plan(cfg, run, plan, run_dir, built, fips, step)
+    except sp.SrcpatchError as exc:
+        _eprint(f"  ! {exc}")
+        sp.save_plan(run_dir, plan)
+        return 1
+    audit.record(cfg, Finding(source="srcpatch", title=f"{cve} local patch",
+                              cve_ids=[cve], package=args.package,
+                              remediation=Remediation(
+                                  applied=good, rolled_back=plan.state == "rolled-back",
+                                  commands=["dnf install <built rpms>"],
+                                  apply_results=list(plan.steps))),
+                 event="apply", source="cli")
+    if good:
+        rs = sp.needs_restart(run)
+        print("\n  Installed (locally patched, unsupported)."
+              + (f"\n  Restart needed for:\n{rs}" if rs else ""))
+        print(f"  Undo with:  vulnscan-ai srcpatch --rollback {run_id}")
+        return 0
+    print(f"\n  FAILED; state: {plan.state}.")
+    return 1
+
+
 def cmd_menu(cfg: Config, args) -> int:
     """Launch the interactive, menu-driven front-end."""
     from .menu import run_menu
@@ -1374,6 +1771,46 @@ def build_parser() -> argparse.ArgumentParser:
                     help="port-scan breadth: known (default) | top1000 | all "
                          "| a literal nmap -p spec, then exit")
     sp.set_defaults(func=cmd_network)
+
+    sp = sub.add_parser(
+        "netscaler",
+        help="mitigation planner for NetScaler CVEs without a patch (SSH, "
+             "AI proposal, rollback)")
+    sp.add_argument("--add", action="append", metavar="HOST",
+                    help="authorize an appliance (repeatable), then exit")
+    sp.add_argument("--remove", action="append", metavar="HOST",
+                    help="remove an appliance (repeatable), then exit")
+    sp.add_argument("--set-user", metavar="USER", help="ssh user (default nsroot), then exit")
+    sp.add_argument("--set-key", metavar="PATH", help="ssh private key path, then exit")
+    sp.add_argument("--host", metavar="HOST", help="appliance to work on (must be authorized)")
+    sp.add_argument("--check", action="store_true",
+                    help="read-only probe: version + HA role over SSH, then exit")
+    sp.add_argument("--cve", metavar="CVE-ID", help="the vulnerability to mitigate")
+    sp.add_argument("--advisory-file", metavar="FILE",
+                    help="vendor bulletin text (Citrix CTX article) to ground the AI")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="run every read-only step but execute no change")
+    sp.add_argument("--rollback", metavar="RUN_ID", help="undo an applied mitigation")
+    sp.add_argument("--runs", action="store_true", help="list recorded runs, then exit")
+    sp.set_defaults(func=cmd_netscaler)
+
+    sp = sub.add_parser(
+        "srcpatch",
+        help="interim local fix for an open-source CVE with no vendor update "
+             "(upstream patch, AI backport, container build, rollback)")
+    sp.add_argument("--package", metavar="NAME", help="installed package to patch")
+    sp.add_argument("--cve", metavar="CVE-ID", help="the vulnerability to fix")
+    sp.add_argument("--patch-url", action="append", metavar="URL",
+                    help="https URL of the upstream fix (repeatable); default: "
+                         "commit links from the CVE's NVD references")
+    sp.add_argument("--patch-file", metavar="FILE", help="local upstream patch file")
+    sp.add_argument("--advisory-file", metavar="FILE",
+                    help="advisory text to ground the AI backport")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="build, but stop before installing")
+    sp.add_argument("--rollback", metavar="RUN_ID", help="reinstall the saved originals")
+    sp.add_argument("--runs", action="store_true", help="list recorded runs, then exit")
+    sp.set_defaults(func=cmd_srcpatch)
 
     sp = sub.add_parser("audit",
                         help="show the remediation audit log (applied fixes + rollbacks)")

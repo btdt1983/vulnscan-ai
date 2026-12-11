@@ -65,6 +65,19 @@ class Config:
     # some services (nfs, etcd, couchdb, rabbitmq-mgmt) have no nmap
     # fingerprint distinctive enough to classify by name at all.
     network_scan_ports: str = "known"
+    # NetScaler (Citrix ADC) mitigation planner, over SSH (vulnscanai/netscaler.py).
+    # Same safety rail as network_targets: an explicit allow-list, empty by
+    # default, managed with `vulnscan-ai netscaler --add/--remove`. Key/agent
+    # auth only -- no password is ever stored or sent.
+    netscaler_targets: List[str] = field(default_factory=list)
+    netscaler_user: str = "nsroot"
+    netscaler_key: Optional[str] = None      # ssh private key path; None = ssh-agent/default keys
+    netscaler_ssh_timeout: int = 15          # ssh ConnectTimeout, seconds
+    netscaler_appliance_backup: bool = True  # `create system backup` before applying
+    # Open-source backport planner (`srcpatch`, vulnscanai/srcpatch.py): builds in
+    # a podman container; image defaults to almalinux:<host major>.
+    srcpatch_image: Optional[str] = None
+    srcpatch_skip_check: bool = False        # skip the package's %check during the build
     # Compliance benchmark scanning (scan --compliance <profile>).
     compliance_profile: str = "cis-l1"       # default XCCDF profile (alias or id)
     compliance_datastream: Optional[str] = None  # SCAP datastream path; None = auto-detect

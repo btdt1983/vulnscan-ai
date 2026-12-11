@@ -26,6 +26,8 @@ vulnscan-ai [GLOBAL OPTIONS] <command> [COMMAND OPTIONS]
 | [`dashboard`](#dashboard) | Serve saved findings over an HTTPS login dashboard |
 | [`news`](#news) | Show recent vulnerability advisories (CISA KEV, NVD, distro errata) |
 | [`network`](#network) | Manage the `network` scanner's authorized-target allow-list (does not scan) |
+| [`srcpatch`](#srcpatch) | Interim local fix for an open-source CVE with no vendor update (upstream patch, AI backport, container build, rollback) |
+| [`netscaler`](#netscaler) | Mitigation planner for NetScaler CVEs that have no patch yet (SSH, AI proposal, rollback) |
 
 ---
 
@@ -790,6 +792,99 @@ vulnscan-ai network --ports top1000
 > Only add hosts/networks you are **explicitly authorized** to test with
 > nmap. There is no per-scan `--target` override on `scan` itself — this
 > command is the only way to change what gets probed.
+
+---
+
+## `netscaler`
+
+For a NetScaler (Citrix ADC / Gateway) CVE with **no installable patch yet**, the
+AI reads the vendor advisory text plus the appliance's **redacted** running
+configuration and proposes a *configuration mitigation* with an inverse command
+for every step. You then choose **[1]** do it yourself (exported `apply.batch` +
+`rollback.batch`), **[2]** let vulnscan-ai apply it with automatic rollback, or
+**[3]** skip.
+
+```
+vulnscan-ai netscaler [--add HOST]... [--remove HOST]... [--set-user USER] [--set-key PATH]
+vulnscan-ai netscaler --host HOST --check
+vulnscan-ai netscaler --host HOST --cve CVE-YYYY-NNNN [--advisory-file FILE] [--dry-run]
+vulnscan-ai netscaler --runs | --rollback RUN_ID
+```
+
+| Option | Description |
+|---|---|
+| `--add HOST` / `--remove HOST` | Authorize / remove an appliance in the `netscaler_targets` allow-list (repeatable), then exit. |
+| `--set-user USER` / `--set-key PATH` | SSH user (default `nsroot`) / private key path, then exit. |
+| `--host HOST` | Appliance to work on. Must be in `netscaler_targets`. |
+| `--check` | Read-only probe: version + HA role over SSH. Run this first — it proves SSH reaches the NetScaler CLI. |
+| `--cve CVE-ID` | The vulnerability to mitigate. |
+| `--advisory-file FILE` | Vendor bulletin text (e.g. the Citrix CTX article) to ground the AI; the public NVD description is added automatically (only the CVE id leaves the host). |
+| `--dry-run` | Run every read-only step, execute no change. |
+| `--runs` / `--rollback RUN_ID` | List recorded runs / undo an applied mitigation. |
+
+**Safety.** SSH key/agent auth only (no password stored or passed), strict host
+key checking, allow-listed hosts only (re-checked before every apply). Nothing
+reaches an external AI provider without your explicit consent per run, and
+passwords/keys/secrets are redacted first (IPs and object names are not). Every
+proposed command is screened against an allow-list of config verbs (`set`,
+`unset`, `enable`, `disable`, `add`, `rm`, `bind`, `unbind`); `shell`, `reboot`,
+`save`, users/system/HA/cluster/network objects are refused. A plan without a
+1:1 inverse command cannot be auto-applied. **Firmware is never upgraded** — if
+the advisory has no config mitigation you get a manual plan only. Apply order:
+running config saved locally → appliance backup (`create system backup`) → apply
+(running config only) → health check (vservers UP must not drop) → on failure the
+inverse commands run → only after a clean check `save ns config`. On an HA pair
+only the primary is touched. Runs live in `<state-dir>/netscaler/<run-id>/`.
+
+> The CLI/output formats are assumed, not yet verified on a real appliance. Run
+> `--check` and `--dry-run` first.
+
+---
+
+## `srcpatch`
+
+For an **installed open-source package** whose CVE has no vendor update yet.
+It finds the upstream fix (commit links in the CVE's NVD references, or
+`--patch-url` / `--patch-file`), fetches the **exact source RPM** of the installed
+build (signature-checked), unpacks it in a **podman container**, and checks
+whether the upstream patch applies cleanly with no fuzz. If it does, the AI is
+not needed; if not, the AI **backports** it to this source version (it never
+writes a fix from scratch — with no upstream patch there is nothing to install).
+You then choose **[1]** do it yourself (patch exported), **[2]** build in the
+container and install with rollback, or **[3]** skip.
+
+```
+vulnscan-ai srcpatch --package NAME --cve CVE-YYYY-NNNN [--patch-url URL]... [--patch-file F]
+                     [--advisory-file F] [--dry-run]
+vulnscan-ai srcpatch --runs | --rollback RUN_ID
+```
+
+| Option | Description |
+|---|---|
+| `--package NAME` | Installed package to patch (any subpackage of the source RPM). |
+| `--cve CVE-ID` | The vulnerability. |
+| `--patch-url URL` | https URL of the upstream fix (repeatable). Default: commit links (GitHub/GitLab) from NVD. |
+| `--patch-file FILE` | Local upstream patch file. |
+| `--advisory-file FILE` | Advisory text to ground the AI backport. |
+| `--dry-run` | Build, but stop before installing. |
+| `--runs` / `--rollback RUN_ID` | List runs / reinstall the saved original RPMs. |
+
+**Safety.** The diff is screened (no absolute/`..` paths, binaries, symlinks,
+renames, spec files; only files from the upstream patch). Source code reaches an
+external AI only after explicit consent. The build runs in the container
+(`srcpatch_image`, default `almalinux:<major>`), never on the host, with the
+installed package's dist tag so the result sorts *above* the installed build
+(release gets `.vulnscan1`) and *below* any later vendor build, which supersedes
+it automatically. Before installing, the exact original RPMs of **every**
+installed subpackage are saved and signature-checked; without them, or if the
+build does not cover all subpackages, nothing is installed. A failed install or
+`--rollback` is `dnf downgrade` from those files. `kernel`, `glibc`, `systemd`,
+`rpm`/`dnf`, bootloader and SELinux policy are never rebuilt; on a FIPS host
+crypto packages (openssl, gnutls, nss, libgcrypt, …) are export-only.
+
+> A successful build does **not** prove the CVE is fixed — only the package's own
+> `%check` ran. The result is locally patched and unsupported by the vendor.
+> Run state is kept in `<state-dir>/srcpatch/<run-id>/`.
 
 ---
 

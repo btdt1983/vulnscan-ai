@@ -19,6 +19,8 @@ _vulnscan-ai() {
     'audit:show the remediation audit log (applied fixes & rollbacks)'
     'news:show recent vulnerability advisories (CISA KEV, NVD, errata)'
     'network:manage the network scanner'\''s authorized-target allow-list'
+    'srcpatch:interim local fix for an open-source CVE without a vendor update (upstream patch, AI backport, rollback)'
+    'netscaler:mitigation planner for NetScaler CVEs without a patch (SSH, AI, rollback)'
   )
   sev=(low moderate important critical)
   scanners=(dnf oscap ssh systemd ports webroot container effective fips network)
@@ -116,6 +118,29 @@ _vulnscan-ai() {
             '*--remove[remove a target]:host/cidr:' \
             '--list[show configured targets and settings, then exit]' \
             '--ports[port-scan breadth]:spec:(known top1000 all)' ;;
+        srcpatch)
+          _arguments \
+            '--package[installed package to patch]:name:' \
+            '--cve[vulnerability to fix]:cve:' \
+            '*--patch-url[https URL of the upstream fix]:url:' \
+            '--patch-file[local upstream patch]:file:_files' \
+            '--advisory-file[advisory text]:file:_files' \
+            '--dry-run[build, do not install]' \
+            '--rollback[reinstall the saved originals]:run id:' \
+            '--runs[list recorded runs]' ;;
+        netscaler)
+          _arguments \
+            '*--add[authorize an appliance]:host:' \
+            '*--remove[remove an appliance]:host:' \
+            '--set-user[ssh user]:user:' \
+            '--set-key[ssh private key]:file:_files' \
+            '--host[appliance to work on]:host:' \
+            '--check[read-only probe: version + HA role]' \
+            '--cve[vulnerability to mitigate]:cve:' \
+            '--advisory-file[vendor bulletin text]:file:_files' \
+            '--dry-run[read-only steps only]' \
+            '--rollback[undo an applied mitigation]:run id:' \
+            '--runs[list recorded runs]' ;;
         setup)
           _arguments \
             '--update[re-pull the downloaded Ollama models instead of running the wizard]' ;;

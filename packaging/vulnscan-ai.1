@@ -271,6 +271,73 @@ Show configured targets and settings, then exit.
 .BI \-\-ports " SPEC"
 Port-scan breadth: \fBknown\fR (default), \fBtop1000\fR, \fBall\fR, or a
 literal nmap \fB\-p\fR spec, then exit.
+.SS srcpatch
+Interim local fix for an installed open-source package whose CVE has no vendor
+update yet. Finds the upstream fix (NVD commit links, \fB\-\-patch\-url\fR or
+\fB\-\-patch\-file\fR), fetches the exact signature-checked source RPM,
+unpacks it in a podman container and, if the upstream patch does not apply as
+is, lets the AI backport it (after consent). Choose: export the patch, build in
+the container and install with rollback, or skip. Core system packages are never
+rebuilt; crypto packages are export-only on a FIPS host. Never writes a fix from
+scratch. A successful build does not prove the CVE is fixed.
+.TP
+.BI \-\-package " NAME"
+Installed package to patch.
+.TP
+.BI \-\-cve " CVE-ID"
+Vulnerability to fix.
+.TP
+.BI \-\-patch\-url " URL"
+https URL of the upstream fix (repeatable).
+.TP
+.BI \-\-patch\-file " FILE"
+Local upstream patch file.
+.TP
+.BI \-\-advisory\-file " FILE"
+Advisory text for the AI backport.
+.TP
+.B \-\-dry\-run
+Build but do not install.
+.TP
+.B \-\-runs
+List recorded runs, then exit.
+.TP
+.BI \-\-rollback " RUN_ID"
+Reinstall the saved original packages.
+.SS netscaler
+Mitigation planner for NetScaler (Citrix ADC) CVEs that have no patch yet. Over
+SSH (key/agent only) it gathers the version, HA role and a redacted running
+configuration (shared with an external AI provider only after explicit consent),
+asks the AI for a configuration mitigation with an inverse command per step,
+and lets you export it, apply it with automatic rollback, or skip. Firmware is
+never upgraded. Hosts must be in \fBnetscaler_targets\fR.
+.TP
+.BI \-\-add " HOST" ", " \-\-remove " HOST"
+Authorize / remove an appliance (repeatable), then exit.
+.TP
+.BI \-\-set\-user " USER" ", " \-\-set\-key " PATH"
+SSH user (default nsroot) / private key, then exit.
+.TP
+.BI \-\-host " HOST"
+Appliance to work on.
+.TP
+.B \-\-check
+Read-only probe (version, HA role), then exit.
+.TP
+.BI \-\-cve " CVE-ID"
+Vulnerability to mitigate.
+.TP
+.BI \-\-advisory\-file " FILE"
+Vendor bulletin text used to ground the AI.
+.TP
+.B \-\-dry\-run
+Run read-only steps only; change nothing.
+.TP
+.B \-\-runs
+List recorded runs, then exit.
+.TP
+.BI \-\-rollback " RUN_ID"
+Undo an applied mitigation.
 .SH EXIT STATUS
 .TP
 .B 0
